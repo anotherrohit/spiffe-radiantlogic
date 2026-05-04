@@ -1,0 +1,7 @@
+# Empty ConfigMap that the SPIRE Server populates with the trust bundle PEM.
+# Agents read it at boot and use it to authenticate the server.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-bundle
+  namespace: spire

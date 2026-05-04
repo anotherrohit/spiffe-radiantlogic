@@ -1,0 +1,16 @@
+# The SPIFFE CSI driver lets workload pods mount the SPIRE Agent's Workload
+# API socket without granting them hostPath. Workloads simply request a
+# `csi.spiffe.io` volume and the driver sets up the bind-mount.
+#
+# Upstream chart: https://github.com/spiffe/spiffe-csi
+# Apply via Helm in scripts/01-deploy-spire.sh — this manifest documents
+# what's expected to be present.
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: csi.spiffe.io
+spec:
+  attachRequired: false
+  podInfoOnMount: true
+  volumeLifecycleModes:
+    - Ephemeral

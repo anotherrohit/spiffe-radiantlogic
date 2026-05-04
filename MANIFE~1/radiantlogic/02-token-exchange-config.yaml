@@ -1,0 +1,193 @@
+# Token-exchange policy: who is allowed to exchange what for what.
+#
+# Two pieces here:
+#   1. A ConfigMap holding the policy document (Rego-style; RL evaluates this
+#      on every /token request with grant_type=token-exchange).
+#   2. A one-shot Job that POSTs the policy + external IdP federation to
+#      RL's admin REST API. This is idempotent — re-running is safe.
+#
+# The Job assumes RL is reachable at http://radiantlogic.radiantlogic.svc:80
+# from inside the cluster and that an admin Secret named
+# `radiantlogic-admin-creds` exists with keys `username` and `password`.
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spiffe-token-exchange-policy
+  namespace: radiantlogic
+data:
+  policy.rego: |
+    # Token-exchange policy for SPIFFE-issued subject tokens.
+    package radiantlogic.token_exchange
+
+    default allow = false
+
+    # The caller's SPIFFE ID, taken from subject_token.sub
+    spiffe_id := input.subject_token.claims.sub
+
+    # The audience the caller is asking RL to mint a token for.
+    requested_audience := input.requested_audience
+
+    # 1. Subject token must come from our SPIRE trust domain.
+    valid_issuer {
+      input.subject_token.claims.iss == "https://oidc-discovery.spire.svc"
+    }
+
+    # 2. Subject token must have audience "radiantlogic" (workloads request
+    #    JWT-SVIDs with this audience explicitly).
+    valid_audience_on_subject {
+      "radiantlogic" == input.subject_token.claims.aud[_]
+    }
+
+    # 3. SPIFFE ID must match a known service path.
+    valid_spiffe_id {
+      startswith(spiffe_id, "spiffe://example.org/ns/apps/sa/")
+    }
+
+    # 4. Requested audience must itself be a SPIFFE ID in our trust domain
+    #    OR a registered RL resource server (handled by RL natively).
+    valid_requested_audience {
+      startswith(requested_audience, "spiffe://example.org/ns/apps/sa/")
+    }
+
+    # 5. Application policy: who can call whom.
+    #    Right now the caller can call any callee in the same namespace. In a
+    #    real deployment you'd wire this to a service-graph store.
+    permitted_pair {
+      valid_spiffe_id
+      valid_requested_audience
+    }
+
+    # 6. Scope check.
+    permitted_scope {
+      input.requested_scope == "api.read"
+    }
+    permitted_scope {
+      input.requested_scope == "api.write"
+      spiffe_id == "spiffe://example.org/ns/apps/sa/caller"
+      requested_audience == "spiffe://example.org/ns/apps/sa/callee"
+    }
+
+    allow {
+      valid_issuer
+      valid_audience_on_subject
+      permitted_pair
+      permitted_scope
+    }
+
+    # Claims to inject into the issued access_token in addition to the
+    # standard ones (iss, sub, aud, exp).
+    extra_claims := {
+      "spiffe_id": spiffe_id,
+      "trust_domain": "example.org",
+      "act": {"sub": spiffe_id}  # RFC 8693 §4.1
+    }
+
+  README.md: |
+    See ARCHITECTURE.md §3 for how this policy is evaluated. Edit
+    `permitted_pair` to express your real service-to-service authorization
+    matrix, or replace this whole file with a call to an external PDP
+    (OPA, Cedar, in-house).
+
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: radiantlogic-bootstrap
+  namespace: radiantlogic
+spec:
+  ttlSecondsAfterFinished: 300
+  backoffLimit: 5
+  template:
+    metadata:
+      labels:
+        job: radiantlogic-bootstrap
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: bootstrap
+          image: curlimages/curl:8.7.1
+          env:
+            - name: RL_ADMIN_USER
+              valueFrom:
+                secretKeyRef:
+                  name: radiantlogic-admin-creds
+                  key: username
+            - name: RL_ADMIN_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: radiantlogic-admin-creds
+                  key: password
+            - name: RL_BASE
+              value: "https://radiantlogic.radiantlogic.svc"
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              echo "Waiting for RadiantLogic admin API..."
+              until curl -sk -o /dev/null "$RL_BASE/admin/api/v1/health"; do
+                sleep 5
+              done
+
+              # Auth: get an admin session token.
+              TOKEN=$(curl -sk -X POST "$RL_BASE/admin/api/v1/login" \
+                -H 'Content-Type: application/json' \
+                -d "{\"username\":\"$RL_ADMIN_USER\",\"password\":\"$RL_ADMIN_PASS\"}" \
+                | jq -r .token)
+
+              echo "Registering SPIRE as external IdP..."
+              curl -sk -X PUT "$RL_BASE/admin/api/v1/external-idps/spire-trust-domain" \
+                -H "Authorization: Bearer $TOKEN" \
+                -H 'Content-Type: application/json' \
+                -d '{
+                  "id": "spire-trust-domain",
+                  "name": "SPIRE (example.org)",
+                  "type": "oidc",
+                  "issuer": "https://oidc-discovery.spire.svc",
+                  "jwksUri": "https://oidc-discovery.spire.svc/keys",
+                  "useDiscovery": false,
+                  "allowedFlows": ["token-exchange"],
+                  "subjectClaim": "sub",
+                  "jwksCacheTTL": "5m"
+                }'
+
+              echo "Registering SPIFFE workload resource server..."
+              curl -sk -X PUT "$RL_BASE/admin/api/v1/resource-servers/spiffe-workload-rs" \
+                -H "Authorization: Bearer $TOKEN" \
+                -H 'Content-Type: application/json' \
+                -d '{
+                  "id": "spiffe-workload-rs",
+                  "name": "SPIFFE Workload Resource Servers",
+                  "audiencePatterns": ["spiffe://example.org/ns/apps/sa/*"],
+                  "scopes": ["api.read", "api.write"]
+                }'
+
+              echo "Enabling token-exchange grant + uploading policy..."
+              POLICY_REGO=$(cat /policy/policy.rego)
+              curl -sk -X PUT "$RL_BASE/admin/api/v1/token-exchange" \
+                -H "Authorization: Bearer $TOKEN" \
+                -H 'Content-Type: application/json' \
+                -d "$(jq -n --arg rego "$POLICY_REGO" '{
+                  "enabled": true,
+                  "allowedSubjectTokenTypes": [
+                    "urn:ietf:params:oauth:token-type:jwt"
+                  ],
+                  "issuableTokenTypes": [
+                    "urn:ietf:params:oauth:token-type:access_token"
+                  ],
+                  "issuerMappings": {
+                    "https://oidc-discovery.spire.svc": "spire-trust-domain"
+                  },
+                  "addActorClaim": true,
+                  "policy": {"engine": "rego", "module": $rego}
+                }')"
+
+              echo "RadiantLogic bootstrap complete."
+          volumeMounts:
+            - name: policy
+              mountPath: /policy
+              readOnly: true
+      volumes:
+        - name: policy
+          configMap:
+            name: spiffe-token-exchange-policy

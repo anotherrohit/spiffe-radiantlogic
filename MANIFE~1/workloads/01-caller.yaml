@@ -1,0 +1,94 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: caller
+  namespace: apps
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: caller
+  namespace: apps
+  labels:
+    app: caller
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: caller
+  template:
+    metadata:
+      labels:
+        app: caller
+    spec:
+      serviceAccountName: caller
+      automountServiceAccountToken: false
+      containers:
+        - name: caller
+          image: ghcr.io/example/spiffe-rl-caller:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            # The SPIFFE Workload API endpoint, exposed by the CSI driver.
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: unix:///spiffe-workload-api/spire-agent.sock
+            - name: RL_TOKEN_ENDPOINT
+              value: https://radiantlogic.radiantlogic.svc/oauth2/token
+            - name: CALLEE_URL
+              value: https://callee.apps.svc.cluster.local/protected
+            - name: CALLEE_AUDIENCE
+              value: spiffe://example.org/ns/apps/sa/callee
+            - name: REQUESTED_SCOPE
+              value: api.read
+          volumeMounts:
+            - name: spiffe-workload-api
+              mountPath: /spiffe-workload-api
+              readOnly: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 1
+      volumes:
+        # SPIFFE CSI ephemeral mount: the agent socket appears at
+        # /spiffe-workload-api/ inside the pod.
+        - name: spiffe-workload-api
+          csi:
+            driver: csi.spiffe.io
+            readOnly: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: caller
+  namespace: apps
+spec:
+  type: ClusterIP
+  selector:
+    app: caller
+  ports:
+    - port: 80
+      targetPort: 8080
+      name: http

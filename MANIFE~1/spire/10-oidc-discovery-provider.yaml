@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-oidc-discovery-provider
+  namespace: spire
+data:
+  # The OIDC Discovery Provider talks to spire-server over the in-pod unix
+  # socket and republishes JWKS over HTTPS. RadiantLogic's external IdP config
+  # points at https://oidc-discovery.spire.svc as the issuer.
+  #
+  # In production: terminate TLS with a real cert (cert-manager + Let's
+  # Encrypt or your internal CA). For the PoC we use the bundled
+  # ACME/self-signed flow.
+  oidc-discovery-provider.conf: |
+    log_level = "INFO"
+    domains = ["oidc-discovery.spire.svc", "oidc-discovery.spire.svc.cluster.local"]
+
+    # Pull the SPIRE bundle (and key set) from the server's local socket.
+    server_api {
+      address = "unix:///tmp/spire-server/private/api.sock"
+    }
+
+    # Listen on 8443 with a self-signed cert generated at startup.
+    # Replace with `acme {}` or a static cert in production.
+    serving_cert_file {
+      cert_file_path = "/run/spire/oidc-tls/tls.crt"
+      key_file_path  = "/run/spire/oidc-tls/tls.key"
+      addr = ":8443"
+    }
+
+    # Required for RL's discovery to succeed; advertises this as the issuer.
+    # Must match the `jwt_issuer` in spire-server config.
+    issuer = "https://oidc-discovery.spire.svc"
+
+    # Optional: cap how often RL can pull JWKS. Default 5 min is fine.
+    health_checks {
+      bind_port = "8008"
+    }

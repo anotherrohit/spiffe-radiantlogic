@@ -1,0 +1,113 @@
+# One-shot Job that creates SPIRE registration entries for caller and callee.
+# Each entry maps a workload selector (k8s namespace + service account) to a
+# SPIFFE ID. The Job runs `spire-server entry create` against the server's
+# in-pod admin socket via `kubectl exec`.
+#
+# In production, replace this with the spire-controller-manager
+# (https://github.com/spiffe/spire-controller-manager), which reconciles
+# `ClusterSPIFFEID` CRs continuously instead of one-shot.
+
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spire-registrar
+  namespace: spire
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: spire-registrar
+  namespace: spire
+rules:
+  - apiGroups: [""]
+    resources: ["pods/exec", "pods"]
+    verbs: ["get", "list", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: spire-registrar
+  namespace: spire
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: spire-registrar
+subjects:
+  - kind: ServiceAccount
+    name: spire-registrar
+    namespace: spire
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: register-workloads
+  namespace: spire
+spec:
+  ttlSecondsAfterFinished: 600
+  backoffLimit: 5
+  template:
+    metadata:
+      labels:
+        job: register-workloads
+    spec:
+      serviceAccountName: spire-registrar
+      restartPolicy: OnFailure
+      containers:
+        - name: registrar
+          image: bitnami/kubectl:1.30
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -euo pipefail
+
+              echo "Waiting for spire-server pod..."
+              until kubectl -n spire get pod spire-server-0 \
+                  -o jsonpath='{.status.phase}' 2>/dev/null | grep -q Running; do
+                sleep 3
+              done
+
+              echo "Waiting for spire-server admin socket..."
+              until kubectl -n spire exec spire-server-0 -c spire-server -- \
+                  test -S /tmp/spire-server/private/api.sock 2>/dev/null; do
+                sleep 3
+              done
+
+              # Convenience wrapper.
+              srv() {
+                kubectl -n spire exec spire-server-0 -c spire-server -- \
+                  /opt/spire/bin/spire-server "$@" \
+                  -socketPath /tmp/spire-server/private/api.sock
+              }
+
+              # Create a "node alias" that any agent attested via k8s_psat
+              # will share. This becomes the parent of every workload entry.
+              echo "Creating node-alias entry..."
+              srv entry create \
+                -node \
+                -spiffeID spiffe://example.org/agent/k8s_psat \
+                -selector k8s_psat:cluster:demo-cluster || true
+
+              echo "Registering caller..."
+              srv entry create \
+                -parentID spiffe://example.org/agent/k8s_psat \
+                -spiffeID spiffe://example.org/ns/apps/sa/caller \
+                -selector k8s:ns:apps \
+                -selector k8s:sa:caller \
+                -ttl 3600 \
+                -jwtSVIDTTL 300 \
+                -admin=false \
+                -dnsName caller.apps.svc.cluster.local || true
+
+              echo "Registering callee..."
+              srv entry create \
+                -parentID spiffe://example.org/agent/k8s_psat \
+                -spiffeID spiffe://example.org/ns/apps/sa/callee \
+                -selector k8s:ns:apps \
+                -selector k8s:sa:callee \
+                -ttl 3600 \
+                -jwtSVIDTTL 300 \
+                -admin=false \
+                -dnsName callee.apps.svc.cluster.local || true
+
+              echo "Final entries:"
+              srv entry show

@@ -1,0 +1,80 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: callee
+  namespace: apps
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: callee
+  namespace: apps
+  labels:
+    app: callee
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: callee
+  template:
+    metadata:
+      labels:
+        app: callee
+    spec:
+      serviceAccountName: callee
+      automountServiceAccountToken: false
+      containers:
+        - name: callee
+          image: ghcr.io/example/spiffe-rl-callee:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: RL_ISSUER
+              value: https://radiantlogic.example.com
+            - name: RL_JWKS_URL
+              value: https://radiantlogic.radiantlogic.svc/oauth2/jwks
+            - name: MY_AUDIENCE
+              value: spiffe://example.org/ns/apps/sa/callee
+            - name: REQUIRED_SCOPE
+              value: api.read
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: callee
+  namespace: apps
+spec:
+  type: ClusterIP
+  selector:
+    app: callee
+  ports:
+    - port: 443
+      targetPort: 8080
+      name: https

@@ -1,0 +1,167 @@
+# Helm values for RadiantLogic IDM v8.1
+# Reference: https://developer.radiantlogic.com/idm/v8.1/installation/self-managed/
+#
+# Apply with:
+#   helm install radiantlogic radiantlogic/idm \
+#     --namespace radiantlogic \
+#     --values manifests/radiantlogic/01-radiantlogic-values.yaml
+#
+# Values shown here cover only the OIDC-provider + token-exchange
+# integration; you'll layer in your standard cluster (DB, persistence,
+# ingress) values too.
+
+global:
+  trustDomain: example.org
+
+image:
+  # Provided by your RL customer registry.
+  repository: registry.radiantlogic.com/idm
+  tag: 8.1.4
+  pullPolicy: IfNotPresent
+  pullSecrets:
+    - name: radiantlogic-registry
+
+# License must be mounted as a Secret with key `license.lic`.
+# kubectl create secret generic radiantlogic-license \
+#   --namespace radiantlogic \
+#   --from-file=license.lic=/path/to/license
+licenseSecret: radiantlogic-license
+
+replicaCount: 1
+
+service:
+  type: ClusterIP
+  ports:
+    https: 443
+    admin: 7443
+
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: radiantlogic.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - hosts: [radiantlogic.example.com]
+      secretName: radiantlogic-tls
+
+# ─────────────────────────────────────────────────────────────────────────
+# OIDC Provider configuration
+# ─────────────────────────────────────────────────────────────────────────
+# These values become the IDM's `application.yaml` overlay. Property names
+# follow RL's IDM v8.1 admin reference; if they don't match your minor
+# version, adjust accordingly.
+idm:
+  oidc:
+    enabled: true
+    issuer: https://radiantlogic.example.com
+    # Lifetimes
+    accessTokenTTL: 300s        # 5 min
+    refreshTokenTTL: 24h
+    idTokenTTL: 300s
+    # Signing
+    signingAlgorithm: RS256
+    keyRotationInterval: 24h
+    # Discovery
+    discoveryEnabled: true       # serves /.well-known/openid-configuration
+    jwksEnabled: true            # serves /jwks
+    # Endpoints (relative to issuer)
+    endpoints:
+      token: /oauth2/token
+      authorize: /oauth2/authorize
+      userinfo: /oauth2/userinfo
+      jwks: /oauth2/jwks
+      introspect: /oauth2/introspect
+
+  # ───────────────────────────────────────────────────────────────────────
+  # External IdP federation — register SPIRE as a trusted issuer
+  # ───────────────────────────────────────────────────────────────────────
+  externalIdps:
+    - id: spire-trust-domain
+      name: SPIRE (example.org)
+      type: oidc
+      issuer: https://oidc-discovery.spire.svc
+      jwksUri: https://oidc-discovery.spire.svc/keys
+      # Don't perform discovery — go straight to JWKS, since SPIRE's
+      # discovery doc doesn't advertise userinfo/authorize/etc.
+      useDiscovery: false
+      # Trust this IdP only for token-exchange (not for interactive login).
+      allowedFlows: [token-exchange]
+      # The `sub` claim is a SPIFFE ID; carry it through verbatim into
+      # downstream tokens.
+      subjectClaim: sub
+      # Optional: trust the SPIRE OIDC TLS via the cluster CA bundle.
+      tlsCaBundleSecret: spire-tls-ca
+      # JWKS cache settings
+      jwksCacheTTL: 5m
+
+  # ───────────────────────────────────────────────────────────────────────
+  # Token Exchange (RFC 8693)
+  # ───────────────────────────────────────────────────────────────────────
+  tokenExchange:
+    enabled: true
+    # What `subject_token_type` values RL will accept on /token
+    allowedSubjectTokenTypes:
+      - urn:ietf:params:oauth:token-type:jwt
+      - urn:ietf:params:oauth:token-type:access_token
+    # What `requested_token_type`s RL will issue
+    issuableTokenTypes:
+      - urn:ietf:params:oauth:token-type:access_token
+    # Map subject_token issuer -> external IdP id
+    issuerMappings:
+      "https://oidc-discovery.spire.svc": spire-trust-domain
+    # Whether to add an `act` claim per RFC 8693 §4.1
+    addActorClaim: true
+    # Inline policy reference; full policy lives in 02-token-exchange-config.yaml
+    policyRef: spiffe-token-exchange-policy
+
+  # ───────────────────────────────────────────────────────────────────────
+  # Resource servers — what audiences RL knows about
+  # ───────────────────────────────────────────────────────────────────────
+  resourceServers:
+    - id: spiffe-workload-rs
+      name: SPIFFE Workload Resource Servers
+      # Audience pattern. Any audience matching this is treated as a
+      # registered RS.
+      audiencePatterns:
+        - "spiffe://example.org/ns/apps/sa/*"
+      # The scopes this RS supports
+      scopes:
+        - api.read
+        - api.write
+
+# Mount the SPIRE TLS CA so RL trusts the OIDC Discovery Provider's cert.
+extraVolumes:
+  - name: spire-tls-ca
+    secret:
+      secretName: spire-tls-ca
+      optional: true
+extraVolumeMounts:
+  - name: spire-tls-ca
+    mountPath: /etc/idm/spire-ca
+    readOnly: true
+
+# Health probes
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: https
+    scheme: HTTPS
+  initialDelaySeconds: 60
+readinessProbe:
+  httpGet:
+    path: /healthz
+    port: https
+    scheme: HTTPS
+  initialDelaySeconds: 15
+
+# Resources for a small lab cluster
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    cpu: 2
+    memory: 4Gi
